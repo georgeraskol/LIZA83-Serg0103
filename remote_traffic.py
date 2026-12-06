@@ -6,14 +6,29 @@ import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:
+    mqtt = None
+
+MQTT_BROKER = "broker.hivemq.com"
+MQTT_PORT = 1883
+MQTT_PREFIX = "georgeraskol"
+MQTT_CMD_TOPIC = f"{MQTT_PREFIX}/cmd"
+MQTT_STATUS_TOPIC = f"{MQTT_PREFIX}/status"
+
+VALID_MODES = ("auto", "red", "yellow", "green", "off")
 PINS = {17: "red", 27: "yellow", 22: "green"}
 pin_states = {17: 0, 27: 0, 22: 0}
+
 state = {
     "mode": "auto",       # auto | red | yellow | green | off
     "active_pin": None,   # red | yellow | green | None
     "running": True,
+    "mqtt_connected": False,
 }
 lock = threading.Lock()
+mqtt_client = None
 
 
 def _on_gpio_output(pin, value):
@@ -48,6 +63,38 @@ def set_light(color):
         gpio.output(pin, gpio.HIGH if pin_color == color else gpio.LOW)
 
 
+def get_status_payload():
+    with lock:
+        return {
+            "mode": state["mode"],
+            "active_pin": state["active_pin"],
+            "mqtt_connected": state["mqtt_connected"],
+            "prefix": MQTT_PREFIX,
+        }
+
+
+def publish_mqtt_status():
+    if mqtt_client is None:
+        return
+    payload = json.dumps(get_status_payload(), ensure_ascii=False)
+    try:
+        mqtt_client.publish(MQTT_STATUS_TOPIC, payload, qos=0, retain=True)
+    except Exception:
+        pass
+
+
+def apply_mode(mode, publish_status=True):
+    if mode not in VALID_MODES:
+        mode = "auto"
+    with lock:
+        state["mode"] = mode
+        if mode != "auto":
+            set_light(None if mode == "off" else mode)
+    if publish_status:
+        publish_mqtt_status()
+    return mode
+
+
 def sleep_interruptible(seconds, expected_mode):
     deadline = time.time() + seconds
     while time.time() < deadline:
@@ -59,6 +106,7 @@ def sleep_interruptible(seconds, expected_mode):
 
 
 def traffic_loop():
+    last_pin = None
     while True:
         with lock:
             if not state["running"]:
@@ -82,13 +130,81 @@ def traffic_loop():
             set_light(None)
             time.sleep(0.2)
 
+        with lock:
+            current_pin = state["active_pin"]
+        if current_pin != last_pin:
+            last_pin = current_pin
+            publish_mqtt_status()
+
+
+def _on_mqtt_connect(client, userdata, flags, reason_code, properties=None):
+    rc_val = getattr(reason_code, "value", reason_code)
+    connected = rc_val == 0
+    with lock:
+        state["mqtt_connected"] = connected
+    if connected:
+        client.subscribe(MQTT_CMD_TOPIC, qos=0)
+        publish_mqtt_status()
+
+
+def _on_mqtt_disconnect(client, userdata, disconnect_flags=None, reason_code=None, properties=None):
+    with lock:
+        state["mqtt_connected"] = False
+
+
+def _on_mqtt_message(client, userdata, msg):
+    raw = msg.payload.decode("utf-8", errors="ignore").strip()
+    cmd_mode = None
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            cmd_mode = str(data.get("mode", "")).strip().lower()
+        except Exception:
+            cmd_mode = None
+    else:
+        cmd_mode = raw.lower()
+
+    if cmd_mode in VALID_MODES:
+        apply_mode(cmd_mode, publish_status=True)
+
+
+def start_mqtt():
+    global mqtt_client
+    if mqtt is None:
+        print("MQTT: пакет paho-mqtt не установлен, работаем только по HTTP")
+        return
+
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    client.on_connect = _on_mqtt_connect
+    client.on_disconnect = _on_mqtt_disconnect
+    client.on_message = _on_mqtt_message
+
+    def _connect_worker():
+        while True:
+            with lock:
+                if not state["running"]:
+                    break
+                already = state["mqtt_connected"]
+            if not already:
+                try:
+                    client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
+                    client.loop_start()
+                    break
+                except Exception:
+                    time.sleep(3)
+            else:
+                time.sleep(2)
+
+    mqtt_client = client
+    threading.Thread(target=_connect_worker, daemon=True).start()
+
 
 HTML_PAGE = """<!doctype html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Светофор — пульт управления</title>
+  <title>Светофор — HTTP + MQTT</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -106,7 +222,7 @@ HTML_PAGE = """<!doctype html>
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 18px;
+      gap: 16px;
     }
     h1 {
       margin: 0;
@@ -120,8 +236,18 @@ HTML_PAGE = """<!doctype html>
       border-radius: 14px;
       padding: 12px 16px;
       display: flex;
-      justify-content: space-between;
+      flex-direction: column;
+      gap: 6px;
       font-size: 14px;
+    }
+    .status-row {
+      display: flex;
+      justify-content: space-between;
+    }
+    .mqtt-badge {
+      font-size: 12px;
+      color: #9fb0c7;
+      text-align: center;
     }
     .light-box {
       background: #1d232d;
@@ -188,8 +314,18 @@ HTML_PAGE = """<!doctype html>
     <h1>Управление светофором</h1>
 
     <div class="status-card">
-      <div>Режим: <strong id="modeText">...</strong></div>
-      <div>Сигнал: <strong id="pinText">...</strong></div>
+      <div class="status-row">
+        <span>Режим:</span>
+        <strong id="modeText">...</strong>
+      </div>
+      <div class="status-row">
+        <span>Сигнал:</span>
+        <strong id="pinText">...</strong>
+      </div>
+      <div class="status-row">
+        <span>MQTT:</span>
+        <strong id="mqttText">Проверка...</strong>
+      </div>
     </div>
 
     <div class="light-box">
@@ -205,6 +341,8 @@ HTML_PAGE = """<!doctype html>
       <button class="btn-green" onclick="sendMode('green')">Зелёный</button>
       <button class="btn-off" onclick="sendMode('off')">Выключить все</button>
     </div>
+
+    <div class="mqtt-badge">Топики: georgeraskol/cmd и georgeraskol/status</div>
   </div>
 
   <script>
@@ -226,6 +364,7 @@ HTML_PAGE = """<!doctype html>
       const data = await res.json();
       document.getElementById("modeText").textContent = labels[data.mode] || data.mode;
       document.getElementById("pinText").textContent = labels[data.active_pin] || "Нет";
+      document.getElementById("mqttText").textContent = data.mqtt_connected ? "Подключён" : "Нет связи";
 
       document.getElementById("bulb-red").classList.toggle("on", data.active_pin === "red");
       document.getElementById("bulb-yellow").classList.toggle("on", data.active_pin === "yellow");
@@ -252,25 +391,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif parsed.path == "/cmd":
             mode = parse_qs(parsed.query).get("mode", ["auto"])[0]
-            if mode not in ("auto", "red", "yellow", "green", "off"):
-                mode = "auto"
-            with lock:
-                state["mode"] = mode
-                if mode != "auto":
-                    set_light(None if mode == "off" else mode)
-            body = json.dumps({"ok": True, "mode": mode}).encode("utf-8")
+            applied = apply_mode(mode, publish_status=True)
+            body = json.dumps({"ok": True, "mode": applied}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         elif parsed.path == "/status":
-            with lock:
-                payload = {
-                    "mode": state["mode"],
-                    "active_pin": state["active_pin"],
-                }
-            body = json.dumps(payload).encode("utf-8")
+            body = json.dumps(get_status_payload(), ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -285,13 +414,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    start_mqtt()
     threading.Thread(target=traffic_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
-    print("Мобильный пульт запущен: http://127.0.0.1:8080")
+    print("HTTP + MQTT пульт запущен: http://127.0.0.1:8080")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         with lock:
             state["running"] = False
+        if mqtt_client is not None:
+            try:
+                mqtt_client.loop_stop()
+                mqtt_client.disconnect()
+            except Exception:
+                pass
         gpio.cleanup()
         srv.shutdown()
