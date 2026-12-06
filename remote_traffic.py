@@ -171,7 +171,7 @@ def _on_mqtt_message(client, userdata, msg):
 def start_mqtt():
     global mqtt_client
     if mqtt is None:
-        print("MQTT: пакет paho-mqtt не установлен, работаем только по HTTP")
+        print("MQTT: пакет paho-mqtt не установлен, работаем по HTTP")
         return
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
